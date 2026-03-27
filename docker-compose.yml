@@ -1,0 +1,181 @@
+services:
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--web.enable-lifecycle"
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    ports:
+      - "9100:9100"
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  graphite:
+    image: graphiteapp/graphite-statsd:latest
+    container_name: graphite
+    ports:
+      - "8080:80"       # изменено с 80 на 8080 — избегаем конфликта с системным nginx/apache
+      - "2003:2003"
+      - "8125:8125/udp"
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  test-metrics:
+    build: ./test-metrics
+    container_name: test-metrics
+    depends_on:
+      - graphite
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  batch-job:
+    build: ./batch-job
+    container_name: batch-job
+    depends_on:
+      - graphite
+    restart: "no"
+    networks:
+      - monitoring
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=kpunep2747
+      - GF_SECURITY_ADMIN_PASSWORD=admin2747
+    volumes:
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+      - graphite
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  # -------------------------------------------------------
+  # Zabbix Stack
+  # -------------------------------------------------------
+
+  zabbix-db:
+    image: mysql:8.0
+    container_name: zabbix-db
+    command: 
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_bin
+      - --log-bin-trust-function-creators=1
+    environment:
+      MYSQL_DATABASE: zabbix
+      MYSQL_USER: kpunep2747
+      MYSQL_PASSWORD: admin2747
+      MYSQL_ROOT_PASSWORD: admin2747
+    volumes:
+      - zabbix-db-data:/var/lib/mysql
+    # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: healthcheck позволяет зависимым сервисам
+    # дождаться реальной готовности MySQL, а не просто факта запуска контейнера
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-padmin2747"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  zabbix-server:
+    image: zabbix/zabbix-server-mysql:alpine-7.0-latest
+    container_name: zabbix-server
+    ports:
+      - "10051:10051"
+    environment:
+      DB_SERVER_HOST: zabbix-db
+      DB_SERVER_PORT: 3306
+      MYSQL_DATABASE: zabbix
+      MYSQL_USER: kpunep2747
+      MYSQL_PASSWORD: admin2747
+      MYSQL_ROOT_PASSWORD: admin2747
+    depends_on:
+      zabbix-db:
+        # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: ждём healthy, а не просто started
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  zabbix-web:
+    image: zabbix/zabbix-web-nginx-mysql:alpine-7.0-latest
+    container_name: zabbix-web
+    ports:
+      - "2747:8080"
+    environment:
+      DB_SERVER_HOST: zabbix-db
+      DB_SERVER_PORT: 3306
+      MYSQL_DATABASE: zabbix
+      MYSQL_USER: kpunep2747
+      MYSQL_PASSWORD: admin2747
+      ZBX_SERVER_HOST: zabbix-server
+      ZBX_SERVER_PORT: 10051
+      PHP_TZ: Asia/Almaty
+    depends_on:
+      zabbix-db:
+        condition: service_healthy
+      zabbix-server:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  zabbix-agent:
+    image: zabbix/zabbix-agent:alpine-7.0-latest
+    container_name: zabbix-agent
+    environment:
+      ZBX_SERVER_HOST: zabbix-server
+      ZBX_SERVER_PORT: 10051
+      ZBX_HOSTNAME: zabbix-agent
+    depends_on:
+      zabbix-server:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+  nagios:
+    image: jasonrivers/nagios:latest
+    container_name: nagios
+    ports:
+      - "8090:80"
+    environment:
+      - NAGIOSADMIN_USER=kpunep2747
+      - NAGIOSADMIN_PASSWORD=admin2747
+    volumes:
+      - nagios-data:/opt/nagios/var
+    restart: unless-stopped
+    networks:
+      - monitoring
+
+volumes:
+  grafana-data:
+  zabbix-db-data:
+  nagios-data:
+
+networks:
+  monitoring:
+    driver: bridge
